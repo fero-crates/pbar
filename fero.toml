@@ -1,0 +1,12 @@
+[package]
+name = "pbar"
+version = "0.1.0"
+description = "Cross-platform terminal progress bars and spinners with above-bar logging"
+license = "MIT"
+repository = "https://github.com/fero-crates/pbar"
+authors = ["Fero Contributors"]
+categories = ["command-line-utilities", "os"]
+keywords = ["progress", "spinner", "terminal", "cli", "tui"]
+
+[dependencies]
+term = "0.1"

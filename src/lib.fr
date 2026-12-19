@@ -1,0 +1,751 @@
+//! Cross-platform terminal progress bars and spinners with above-bar logging.
+//!
+//! `pbar` renders a bottom-pinned progress bar and optional spinner animation
+//! on interactive terminals while keeping log lines printed via
+//! [`ProgressBar::println`] scrolling cleanly above the bar. When stderr or
+//! stdout is redirected (pipes, CI logs), inline ANSI bar updates are skipped
+//! automatically while permanent log lines still print normally.
+//!
+//! # Quick Start
+//!
+//! ```ignore
+//! use std::time::Duration;
+//! use pbar::ProgressBar;
+//!
+//! let pb = ProgressBar::new(10)
+//!     .with_prefix("Building")
+//!     .with_message("core");
+//! pb.enable_steady_tick(Duration::from_millis(80));
+//!
+//! for i in 0..10 {
+//!     pb.println(format!("   Compiling crate-{}", i).as_str());
+//!     pb.inc(1);
+//! }
+//! pb.finish_and_clear();
+//! ```
+
+use std::{
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
+};
+
+use term::{CLEAR_LINE, Stream, Style};
+
+/// Default Braille spinner frames.
+pub const DEFAULT_TICK_CHARS: [&'static str; 10] =
+    ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+
+/// ASCII-only spinner frames for terminals without Unicode support.
+pub const ASCII_TICK_CHARS: [&'static str; 4] = ["|", "/", "-", "\\"];
+
+/// Where a [`ProgressBar`] draws its output.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum DrawTarget {
+    /// Draw to standard error when stderr is an interactive terminal.
+    Stderr,
+    /// Draw to standard output when stdout is an interactive terminal.
+    Stdout,
+    /// Never draw inline progress updates.
+    Hidden,
+}
+
+impl DrawTarget {
+    fn stream(self) -> Option<Stream> {
+        match self {
+            DrawTarget::Stderr => Some(Stream::Stderr),
+            DrawTarget::Stdout => Some(Stream::Stdout),
+            DrawTarget::Hidden => None,
+        }
+    }
+
+    fn is_visible(self) -> bool {
+        match self.stream() {
+            Some(s) => term::is_terminal(s),
+            None => false,
+        }
+    }
+
+    fn write_raw(self, text: &str) {
+        match self {
+            DrawTarget::Stderr => eprint!("{}", text),
+            DrawTarget::Stdout => print!("{}", text),
+            DrawTarget::Hidden => {}
+        }
+    }
+
+    fn write_line(self, line: &str) {
+        match self {
+            DrawTarget::Stderr => eprintln!("{}", line),
+            DrawTarget::Stdout => println!("{}", line),
+            DrawTarget::Hidden => {}
+        }
+    }
+}
+
+/// Visual configuration for a [`ProgressBar`].
+#[derive(Clone, Debug)]
+pub struct ProgressStyle {
+    tick_chars: Vec<String>,
+    filled: String,
+    current: String,
+    empty: String,
+    bar_width: usize,
+    show_spinner: bool,
+    show_bar: bool,
+    show_counts: bool,
+    show_percent: bool,
+    show_elapsed: bool,
+    prefix_style: Style,
+    spinner_style: Style,
+    bar_style: Style,
+}
+
+impl ProgressStyle {
+    /// Default style for a determinate progress bar with a leading spinner.
+    pub fn default_bar() -> ProgressStyle {
+        ProgressStyle {
+            tick_chars: DEFAULT_TICK_CHARS
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect(),
+            filled: "=".to_string(),
+            current: ">".to_string(),
+            empty: " ".to_string(),
+            bar_width: 26,
+            show_spinner: true,
+            show_bar: true,
+            show_counts: true,
+            show_percent: false,
+            show_elapsed: false,
+            prefix_style: Style::new().cyan().bold(),
+            spinner_style: Style::new().cyan().bold(),
+            bar_style: Style::new().cyan(),
+        }
+    }
+
+    /// Default style for an indeterminate spinner without a bar.
+    pub fn default_spinner() -> ProgressStyle {
+        let mut s = ProgressStyle::default_bar();
+        s.show_bar = false;
+        s.show_counts = false;
+        s
+    }
+
+    /// Sets custom spinner animation frames.
+    pub fn tick_chars(mut self, frames: &[&str]) -> ProgressStyle {
+        self.tick_chars = frames.iter().map(|s| (*s).to_string()).collect();
+        self
+    }
+
+    /// Uses ASCII-only spinner frames (`|`, `/`, `-`, `\`).
+    pub fn ascii_ticks(self) -> ProgressStyle {
+        self.tick_chars(&ASCII_TICK_CHARS)
+    }
+
+    /// Sets the filled, current-head, and empty glyphs used inside `[...]`.
+    pub fn progress_chars(mut self, filled: &str, current: &str, empty: &str) -> ProgressStyle {
+        self.filled = filled.to_string();
+        self.current = current.to_string();
+        self.empty = empty.to_string();
+        self
+    }
+
+    /// Sets the target width (in columns) of the bar body inside `[...]`.
+    pub fn bar_width(mut self, cols: usize) -> ProgressStyle {
+        self.bar_width = cols;
+        self
+    }
+
+    /// Enables or disables the leading spinner animation.
+    pub fn show_spinner(mut self, on: bool) -> ProgressStyle {
+        self.show_spinner = on;
+        self
+    }
+
+    /// Enables or disables the `[====>   ]` bar segment.
+    pub fn show_bar(mut self, on: bool) -> ProgressStyle {
+        self.show_bar = on;
+        self
+    }
+
+    /// Enables or disables the `pos/len` counter.
+    pub fn show_counts(mut self, on: bool) -> ProgressStyle {
+        self.show_counts = on;
+        self
+    }
+
+    /// Enables or disables the `NN%` percentage display.
+    pub fn show_percent(mut self, on: bool) -> ProgressStyle {
+        self.show_percent = on;
+        self
+    }
+
+    /// Enables or disables the `[MM:SS]` elapsed time display.
+    pub fn show_elapsed(mut self, on: bool) -> ProgressStyle {
+        self.show_elapsed = on;
+        self
+    }
+
+    /// Sets the terminal `term::Style` applied to the prefix label.
+    pub fn prefix_style(mut self, style: Style) -> ProgressStyle {
+        self.prefix_style = style;
+        self
+    }
+
+    /// Sets the terminal `term::Style` applied to the spinner frame.
+    pub fn spinner_style(mut self, style: Style) -> ProgressStyle {
+        self.spinner_style = style;
+        self
+    }
+
+    /// Sets the terminal `term::Style` applied to the filled portion of the
+    /// bar.
+    pub fn bar_style(mut self, style: Style) -> ProgressStyle {
+        self.bar_style = style;
+        self
+    }
+}
+
+struct Ticker {
+    stop: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+}
+
+struct Inner {
+    target: DrawTarget,
+    style: ProgressStyle,
+    pos: u64,
+    len: Option<u64>,
+    prefix: String,
+    message: String,
+    tick_idx: usize,
+    started: Instant,
+    drawn: bool,
+    finished: bool,
+    ticker: Option<Ticker>,
+}
+
+impl Inner {
+    fn clear_line(&mut self) {
+        if !self.drawn {
+            return;
+        }
+        self.drawn = false;
+        self.target.write_raw(format!("\r{}", CLEAR_LINE).as_str());
+    }
+
+    fn draw(&mut self) {
+        if self.finished || !self.target.is_visible() {
+            return;
+        }
+        let stream = match self.target.stream() {
+            Some(s) => s,
+            None => return,
+        };
+        let color = term::supports_color(stream);
+        let width = match term::size_for(stream) {
+            Some((cols, _)) if cols > 20 => cols as usize,
+            _ => 80,
+        };
+        let line = render_line(
+            &self.style,
+            self.pos,
+            self.len,
+            self.prefix.as_str(),
+            self.message.as_str(),
+            self.tick_idx,
+            self.started.elapsed(),
+            width,
+            color,
+        );
+        self.target
+            .write_raw(format!("\r{}{}", CLEAR_LINE, line).as_str());
+        self.drawn = true;
+    }
+
+    fn stop_ticker(&mut self) -> Option<JoinHandle<()>> {
+        match self.ticker.take() {
+            Some(mut t) => {
+                t.stop.store(true, Ordering::Release);
+                if let Some(h) = t.handle.take() {
+                    h.thread().unpark();
+                    Some(h)
+                } else {
+                    None
+                }
+            }
+            None => None,
+        }
+    }
+}
+
+/// Thread-safe handle to a terminal progress bar or spinner.
+///
+/// Cloning a `ProgressBar` returns another handle to the same underlying bar.
+#[derive(Clone)]
+pub struct ProgressBar {
+    inner: Arc<Mutex<Inner>>,
+}
+
+impl ProgressBar {
+    /// Creates a determinate progress bar of length `len` on stderr.
+    pub fn new(len: u64) -> ProgressBar {
+        ProgressBar::with_draw_target(Some(len), DrawTarget::Stderr)
+    }
+
+    /// Creates an indeterminate spinner on stderr.
+    pub fn new_spinner() -> ProgressBar {
+        ProgressBar::with_draw_target(None, DrawTarget::Stderr)
+    }
+
+    /// Creates a hidden progress bar that emits no inline ANSI output.
+    pub fn hidden() -> ProgressBar {
+        ProgressBar::with_draw_target(None, DrawTarget::Hidden)
+    }
+
+    /// Creates a progress bar with an optional total length and explicit
+    /// [`DrawTarget`].
+    pub fn with_draw_target(len: Option<u64>, target: DrawTarget) -> ProgressBar {
+        let style = match len {
+            Some(_) => ProgressStyle::default_bar(),
+            None => ProgressStyle::default_spinner(),
+        };
+        ProgressBar {
+            inner: Arc::new(Mutex::new(Inner {
+                target,
+                style,
+                pos: 0,
+                len,
+                prefix: String::new(),
+                message: String::new(),
+                tick_idx: 0,
+                started: Instant::now(),
+                drawn: false,
+                finished: false,
+                ticker: None,
+            })),
+        }
+    }
+
+    /// Replaces the style and returns `self` (builder convenience).
+    pub fn with_style(self, style: ProgressStyle) -> ProgressBar {
+        self.set_style(style);
+        self
+    }
+
+    /// Sets the style on an existing progress bar.
+    pub fn set_style(&self, style: ProgressStyle) {
+        let mut g = self.inner.lock().unwrap();
+        g.style = style;
+        g.draw();
+    }
+
+    /// Sets the prefix label and returns `self` (builder convenience).
+    pub fn with_prefix(self, prefix: &str) -> ProgressBar {
+        self.set_prefix(prefix);
+        self
+    }
+
+    /// Updates the prefix label (for example `"Building"` or `"Downloading"`).
+    pub fn set_prefix(&self, prefix: &str) {
+        let mut g = self.inner.lock().unwrap();
+        g.prefix = prefix.to_string();
+        g.draw();
+    }
+
+    /// Sets the trailing status message and returns `self`.
+    pub fn with_message(self, msg: &str) -> ProgressBar {
+        self.set_message(msg);
+        self
+    }
+
+    /// Updates the trailing status message and redraws.
+    pub fn set_message(&self, msg: &str) {
+        let mut g = self.inner.lock().unwrap();
+        g.message = msg.to_string();
+        g.draw();
+    }
+
+    /// Sets the total length of the progress bar.
+    pub fn set_length(&self, len: u64) {
+        let mut g = self.inner.lock().unwrap();
+        g.len = Some(len);
+        g.draw();
+    }
+
+    /// Sets the current progress position and redraws.
+    pub fn set_position(&self, pos: u64) {
+        let mut g = self.inner.lock().unwrap();
+        g.pos = pos;
+        g.draw();
+    }
+
+    /// Advances the progress position by `delta` and redraws.
+    pub fn inc(&self, delta: u64) {
+        let mut g = self.inner.lock().unwrap();
+        g.pos = g.pos.saturating_add(delta);
+        g.draw();
+    }
+
+    /// Returns the current progress position.
+    pub fn position(&self) -> u64 {
+        self.inner.lock().unwrap().pos
+    }
+
+    /// Returns the configured total length, if any.
+    pub fn length(&self) -> Option<u64> {
+        self.inner.lock().unwrap().len
+    }
+
+    /// Advances the spinner frame by one step and redraws.
+    pub fn tick(&self) {
+        let mut g = self.inner.lock().unwrap();
+        if g.finished {
+            return;
+        }
+        g.tick_idx = g.tick_idx.wrapping_add(1);
+        g.draw();
+    }
+
+    /// Starts a lightweight background thread that ticks the spinner every
+    /// `interval` while the bar is active on an interactive terminal.
+    ///
+    /// Call [`ProgressBar::finish`], [`ProgressBar::finish_and_clear`], or
+    /// [`ProgressBar::disable_steady_tick`] when done to stop the background
+    /// thread.
+    pub fn enable_steady_tick(&self, interval: Duration) {
+        let old = {
+            let mut g = self.inner.lock().unwrap();
+            if g.finished || !g.target.is_visible() {
+                return;
+            }
+            g.stop_ticker()
+        };
+        if let Some(h) = old {
+            let _ = h.join();
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = stop.clone();
+        let inner_bg = self.inner.clone();
+        let handle = thread::spawn(move || {
+            while !stop_bg.load(Ordering::Acquire) {
+                thread::park_timeout(interval);
+                if stop_bg.load(Ordering::Acquire) {
+                    break;
+                }
+                let mut g = inner_bg.lock().unwrap();
+                if g.finished || stop_bg.load(Ordering::Acquire) {
+                    break;
+                }
+                g.tick_idx = g.tick_idx.wrapping_add(1);
+                g.draw();
+            }
+        });
+        let mut g = self.inner.lock().unwrap();
+        if g.finished {
+            stop.store(true, Ordering::Release);
+            handle.thread().unpark();
+            drop(g);
+            let _ = handle.join();
+            return;
+        }
+        g.ticker = Some(Ticker {
+            stop,
+            handle: Some(handle),
+        });
+        g.draw();
+    }
+
+    /// Stops any active steady-tick background thread.
+    pub fn disable_steady_tick(&self) {
+        let h = self.inner.lock().unwrap().stop_ticker();
+        if let Some(handle) = h {
+            let _ = handle.join();
+        }
+    }
+
+    /// Prints `line` cleanly above the progress bar and redraws the bar below
+    /// it.
+    ///
+    /// When the output stream is not a TTY (for example in CI logs), `line` is
+    /// still printed normally without any ANSI control characters.
+    pub fn println(&self, line: &str) {
+        let mut g = self.inner.lock().unwrap();
+        g.clear_line();
+        g.target.write_line(line);
+        if !g.finished {
+            g.draw();
+        }
+    }
+
+    /// Temporarily clears the progress bar, runs `f`, and redraws the bar.
+    pub fn suspend<F: FnOnce() -> R, R>(&self, f: F) -> R {
+        let mut g = self.inner.lock().unwrap();
+        g.clear_line();
+        let out = f();
+        if !g.finished {
+            g.draw();
+        }
+        out
+    }
+
+    /// Stops the bar, draws its final state, and terminates with a newline.
+    pub fn finish(&self) {
+        let h = {
+            let mut g = self.inner.lock().unwrap();
+            if g.finished {
+                return;
+            }
+            let h = g.stop_ticker();
+            if let Some(len) = g.len {
+                if g.pos < len {
+                    g.pos = len;
+                }
+            }
+            g.draw();
+            if g.drawn {
+                g.target.write_raw("\n");
+                g.drawn = false;
+            }
+            g.finished = true;
+            h
+        };
+        if let Some(handle) = h {
+            let _ = handle.join();
+        }
+    }
+
+    /// Updates the message and finishes the bar, leaving it visible on screen.
+    pub fn finish_with_message(&self, msg: &str) {
+        self.set_message(msg);
+        self.finish();
+    }
+
+    /// Stops the bar and erases it cleanly from the terminal.
+    pub fn finish_and_clear(&self) {
+        let h = {
+            let mut g = self.inner.lock().unwrap();
+            let h = g.stop_ticker();
+            g.clear_line();
+            g.finished = true;
+            h
+        };
+        if let Some(handle) = h {
+            let _ = handle.join();
+        }
+    }
+
+    /// Returns `true` if [`ProgressBar::finish`] or
+    /// [`ProgressBar::finish_and_clear`] has been called.
+    pub fn is_finished(&self) -> bool {
+        self.inner.lock().unwrap().finished
+    }
+
+    /// Renders the current bar line for a given terminal `width` and `color`
+    /// setting without writing to the terminal.
+    pub fn render_for_width(&self, width: usize, color: bool) -> String {
+        let g = self.inner.lock().unwrap();
+        render_line(
+            &g.style,
+            g.pos,
+            g.len,
+            g.prefix.as_str(),
+            g.message.as_str(),
+            g.tick_idx,
+            g.started.elapsed(),
+            width,
+            color,
+        )
+    }
+}
+
+/// Renders a single progress line fitted to `width` terminal columns.
+pub fn render_line(
+    style: &ProgressStyle,
+    pos: u64,
+    len: Option<u64>,
+    prefix: &str,
+    message: &str,
+    tick_idx: usize,
+    elapsed: Duration,
+    width: usize,
+    color: bool,
+) -> String {
+    let max_cols = if width > 1 { width - 1 } else { 1 };
+    let mut out = String::new();
+    let mut used: usize = 0;
+
+    // 1. Optional leading spinner
+    if style.show_spinner && !style.tick_chars.is_empty() {
+        let frame = &style.tick_chars[tick_idx % style.tick_chars.len()];
+        let fcols = char_cols(frame.as_str());
+        if used + fcols <= max_cols {
+            out.push_str(style.spinner_style.paint_if(color, frame.as_str()).as_str());
+            used += fcols;
+        }
+    }
+
+    // 2. Optional prefix
+    if !prefix.is_empty() {
+        let pcols = term::visible_len(prefix);
+        let sep = if used > 0 { 1 } else { 0 };
+        if used + sep + pcols <= max_cols {
+            if sep > 0 {
+                out.push(' ');
+                used += 1;
+            }
+            out.push_str(style.prefix_style.paint_if(color, prefix).as_str());
+            used += pcols;
+        }
+    }
+
+    // 3. Optional elapsed `[MM:SS]`
+    if style.show_elapsed {
+        let secs = elapsed.as_secs();
+        let el = format!("[{:02}:{:02}]", secs / 60, secs % 60);
+        let ecols = el.len();
+        let sep = if used > 0 { 1 } else { 0 };
+        if used + sep + ecols <= max_cols {
+            if sep > 0 {
+                out.push(' ');
+                used += 1;
+            }
+            out.push_str(el.as_str());
+            used += ecols;
+        }
+    }
+
+    // Precompute count / percent suffixes so the bar width adapts cleanly.
+    let mut meta = String::new();
+    if let Some(total) = len {
+        let clamped = if pos > total { total } else { pos };
+        if style.show_counts {
+            let _ = std::fmt::write(&mut meta, format_args!(" {}/{}", clamped, total));
+        }
+        if style.show_percent {
+            let pct = if total == 0 {
+                100
+            } else {
+                (clamped * 100) / total
+            };
+            let _ = std::fmt::write(&mut meta, format_args!(" {:>3}%", pct));
+        }
+    } else if style.show_counts && pos > 0 {
+        let _ = std::fmt::write(&mut meta, format_args!(" {}", pos));
+    }
+    let meta_cols = meta.len();
+
+    // 4. Optional progress bar `[====> ]`
+    if style.show_bar {
+        if let Some(total) = len {
+            let sep = if used > 0 { 1 } else { 0 };
+            let overhead = sep + 2 + meta_cols;
+            if used + overhead + 4 <= max_cols {
+                let avail = max_cols - used - overhead;
+                let bar_w = if avail < style.bar_width {
+                    avail
+                } else {
+                    style.bar_width
+                };
+                if sep > 0 {
+                    out.push(' ');
+                    used += 1;
+                }
+                let clamped = if pos > total { total } else { pos };
+                let filled = if total == 0 {
+                    bar_w
+                } else {
+                    ((clamped as usize) * bar_w) / (total as usize)
+                };
+                let mut bar_fill = String::new();
+                let mut bar_rest = String::new();
+                if clamped >= total {
+                    for _ in 0..bar_w {
+                        bar_fill.push_str(style.filled.as_str());
+                    }
+                } else {
+                    let eq_count = if filled >= bar_w {
+                        bar_w.saturating_sub(1)
+                    } else {
+                        filled
+                    };
+                    for _ in 0..eq_count {
+                        bar_fill.push_str(style.filled.as_str());
+                    }
+                    if eq_count < bar_w {
+                        bar_fill.push_str(style.current.as_str());
+                        for _ in (eq_count + 1)..bar_w {
+                            bar_rest.push_str(style.empty.as_str());
+                        }
+                    }
+                }
+                out.push('[');
+                out.push_str(style.bar_style.paint_if(color, bar_fill.as_str()).as_str());
+                out.push_str(bar_rest.as_str());
+                out.push(']');
+                used += 2 + bar_w;
+            }
+        }
+    }
+
+    // 5. Counts / percent
+    if !meta.is_empty() && used + meta_cols <= max_cols {
+        out.push_str(meta.as_str());
+        used += meta_cols;
+    }
+
+    // 6. Optional trailing message, truncated cleanly to fit terminal width
+    if !message.is_empty() {
+        let rem = max_cols.saturating_sub(used);
+        let sep = if used > 0 { ": " } else { "" };
+        if rem > sep.len() {
+            let budget = rem - sep.len();
+            let truncated = truncate_cols(message, budget);
+            if !truncated.is_empty() {
+                out.push_str(sep);
+                out.push_str(truncated.as_str());
+            }
+        }
+    }
+
+    out
+}
+
+fn char_cols(s: &str) -> usize {
+    let mut n: usize = 0;
+    for _ in s.chars() {
+        n += 1;
+    }
+    n
+}
+
+fn truncate_cols(s: &str, max_cols: usize) -> String {
+    let total = char_cols(s);
+    if total <= max_cols {
+        return s.to_string();
+    }
+    if max_cols <= 3 {
+        let mut out = String::new();
+        for (i, c) in s.chars().enumerate() {
+            if i >= max_cols {
+                break;
+            }
+            out.push(c);
+        }
+        return out;
+    }
+    let mut out = String::new();
+    let keep = max_cols - 3;
+    for (i, c) in s.chars().enumerate() {
+        if i >= keep {
+            break;
+        }
+        out.push(c);
+    }
+    out.push_str("...");
+    out
+}
