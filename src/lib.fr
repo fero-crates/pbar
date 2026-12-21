@@ -1,3 +1,4 @@
+#![deny(missing_docs)]
 //! Cross-platform terminal progress bars and spinners with above-bar logging.
 //!
 //! `pbar` renders a bottom-pinned progress bar and optional spinner animation
@@ -63,10 +64,7 @@ impl DrawTarget {
     }
 
     fn is_visible(self) -> bool {
-        match self.stream() {
-            Some(s) => term::is_terminal(s),
-            None => false,
-        }
+        self.stream().is_some_and(term::is_terminal)
     }
 
     fn write_raw(self, text: &str) {
@@ -564,6 +562,7 @@ impl ProgressBar {
 }
 
 /// Renders a single progress line fitted to `width` terminal columns.
+#[allow(too_many_arguments)]
 pub fn render_line(
     style: &ProgressStyle,
     pos: u64,
