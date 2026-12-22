@@ -240,9 +240,8 @@ impl Inner {
         if self.finished || !self.target.is_visible() {
             return;
         }
-        let stream = match self.target.stream() {
-            Some(s) => s,
-            None => return,
+        let Some(stream) = self.target.stream() else {
+            return;
         };
         let color = term::supports_color(stream);
         let width = match term::size_for(stream) {
