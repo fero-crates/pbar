@@ -9,8 +9,9 @@
 //!
 //! # Quick Start
 //!
-//! ```ignore
+//! ```fero,no_run
 //! use std::time::Duration;
+//!
 //! use pbar::ProgressBar;
 //!
 //! let pb = ProgressBar::new(10)
@@ -34,7 +35,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use term::{CLEAR_LINE, Stream, Style};
+use term::{Stream, Style, control::CLEAR_LINE, detect};
 
 /// Default Braille spinner frames.
 pub const DEFAULT_TICK_CHARS: [&'static str; 10] =
@@ -64,7 +65,7 @@ impl DrawTarget {
     }
 
     fn is_visible(self) -> bool {
-        self.stream().is_some_and(term::is_terminal)
+        self.stream().is_some_and(detect::is_terminal)
     }
 
     fn write_raw(self, text: &str) {
@@ -206,6 +207,181 @@ impl ProgressStyle {
         self.bar_style = style;
         self
     }
+
+    /// Renders a single progress line using this style, fitted to `width`
+    /// terminal columns.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::time::Duration;
+    ///
+    /// use pbar::ProgressStyle;
+    ///
+    /// let style = ProgressStyle::default_bar().bar_width(10);
+    /// let line = style.render_line(
+    ///     5,
+    ///     Some(10),
+    ///     "Building",
+    ///     "core",
+    ///     0,
+    ///     Duration::from_secs(0),
+    ///     80,
+    ///     false,
+    /// );
+    /// assert_eq!(line, "⠋ Building [=====>    ] 5/10: core");
+    /// ```
+    #[allow(too_many_arguments)]
+    pub fn render_line(
+        &self,
+        pos: u64,
+        len: Option<u64>,
+        prefix: &str,
+        message: &str,
+        tick_idx: usize,
+        elapsed: Duration,
+        width: usize,
+        color: bool,
+    ) -> String {
+        let max_cols = if width > 1 { width - 1 } else { 1 };
+        let mut out = String::new();
+        let mut used: usize = 0;
+
+        // 1. Optional leading spinner
+        if self.show_spinner && !self.tick_chars.is_empty() {
+            let frame = &self.tick_chars[tick_idx % self.tick_chars.len()];
+            let fcols = char_cols(frame.as_str());
+            if used + fcols <= max_cols {
+                out.push_str(self.spinner_style.paint_if(color, frame.as_str()).as_str());
+                used += fcols;
+            }
+        }
+
+        // 2. Optional prefix
+        if !prefix.is_empty() {
+            let pcols = Style::visible_len(prefix);
+            let sep = if used > 0 { 1 } else { 0 };
+            if used + sep + pcols <= max_cols {
+                if sep > 0 {
+                    out.push(' ');
+                    used += 1;
+                }
+                out.push_str(self.prefix_style.paint_if(color, prefix).as_str());
+                used += pcols;
+            }
+        }
+
+        // 3. Optional elapsed `[MM:SS]`
+        if self.show_elapsed {
+            let secs = elapsed.as_secs();
+            let el = format!("[{:02}:{:02}]", secs / 60, secs % 60);
+            let ecols = el.len();
+            let sep = if used > 0 { 1 } else { 0 };
+            if used + sep + ecols <= max_cols {
+                if sep > 0 {
+                    out.push(' ');
+                    used += 1;
+                }
+                out.push_str(el.as_str());
+                used += ecols;
+            }
+        }
+
+        // Precompute count / percent suffixes so the bar width adapts cleanly.
+        let mut meta = String::new();
+        if let Some(total) = len {
+            let clamped = if pos > total { total } else { pos };
+            if self.show_counts {
+                let _ = std::fmt::write(&mut meta, format_args!(" {}/{}", clamped, total));
+            }
+            if self.show_percent {
+                let pct = if total == 0 {
+                    100
+                } else {
+                    (clamped * 100) / total
+                };
+                let _ = std::fmt::write(&mut meta, format_args!(" {:>3}%", pct));
+            }
+        } else if self.show_counts && pos > 0 {
+            let _ = std::fmt::write(&mut meta, format_args!(" {}", pos));
+        }
+        let meta_cols = meta.len();
+
+        // 4. Optional progress bar `[====> ]`
+        if self.show_bar {
+            if let Some(total) = len {
+                let sep = if used > 0 { 1 } else { 0 };
+                let overhead = sep + 2 + meta_cols;
+                if used + overhead + 4 <= max_cols {
+                    let avail = max_cols - used - overhead;
+                    let bar_w = if avail < self.bar_width {
+                        avail
+                    } else {
+                        self.bar_width
+                    };
+                    if sep > 0 {
+                        out.push(' ');
+                        used += 1;
+                    }
+                    let clamped = if pos > total { total } else { pos };
+                    let filled = if total == 0 {
+                        bar_w
+                    } else {
+                        ((clamped as usize) * bar_w) / (total as usize)
+                    };
+                    let mut bar_fill = String::new();
+                    let mut bar_rest = String::new();
+                    if clamped >= total {
+                        for _ in 0..bar_w {
+                            bar_fill.push_str(self.filled.as_str());
+                        }
+                    } else {
+                        let eq_count = if filled >= bar_w {
+                            bar_w.saturating_sub(1)
+                        } else {
+                            filled
+                        };
+                        for _ in 0..eq_count {
+                            bar_fill.push_str(self.filled.as_str());
+                        }
+                        if eq_count < bar_w {
+                            bar_fill.push_str(self.current.as_str());
+                            for _ in (eq_count + 1)..bar_w {
+                                bar_rest.push_str(self.empty.as_str());
+                            }
+                        }
+                    }
+                    out.push('[');
+                    out.push_str(self.bar_style.paint_if(color, bar_fill.as_str()).as_str());
+                    out.push_str(bar_rest.as_str());
+                    out.push(']');
+                    used += 2 + bar_w;
+                }
+            }
+        }
+
+        // 5. Counts / percent
+        if !meta.is_empty() && used + meta_cols <= max_cols {
+            out.push_str(meta.as_str());
+            used += meta_cols;
+        }
+
+        // 6. Optional trailing message, truncated cleanly to fit terminal width
+        if !message.is_empty() {
+            let rem = max_cols.saturating_sub(used);
+            let sep = if used > 0 { ": " } else { "" };
+            if rem > sep.len() {
+                let budget = rem - sep.len();
+                let truncated = truncate_cols(message, budget);
+                if !truncated.is_empty() {
+                    out.push_str(sep);
+                    out.push_str(truncated.as_str());
+                }
+            }
+        }
+
+        out
+    }
 }
 
 struct Ticker {
@@ -243,13 +419,12 @@ impl Inner {
         let Some(stream) = self.target.stream() else {
             return;
         };
-        let color = term::supports_color(stream);
-        let width = match term::size_for(stream) {
+        let color = detect::supports_color(stream);
+        let width = match detect::size_for(stream) {
             Some((cols, _)) if cols > 20 => cols as usize,
             _ => 80,
         };
-        let line = render_line(
-            &self.style,
+        let line = self.style.render_line(
             self.pos,
             self.len,
             self.prefix.as_str(),
@@ -546,8 +721,7 @@ impl ProgressBar {
     /// setting without writing to the terminal.
     pub fn render_for_width(&self, width: usize, color: bool) -> String {
         let g = self.inner.lock().unwrap();
-        render_line(
-            &g.style,
+        g.style.render_line(
             g.pos,
             g.len,
             g.prefix.as_str(),
@@ -558,159 +732,6 @@ impl ProgressBar {
             color,
         )
     }
-}
-
-/// Renders a single progress line fitted to `width` terminal columns.
-#[allow(too_many_arguments)]
-pub fn render_line(
-    style: &ProgressStyle,
-    pos: u64,
-    len: Option<u64>,
-    prefix: &str,
-    message: &str,
-    tick_idx: usize,
-    elapsed: Duration,
-    width: usize,
-    color: bool,
-) -> String {
-    let max_cols = if width > 1 { width - 1 } else { 1 };
-    let mut out = String::new();
-    let mut used: usize = 0;
-
-    // 1. Optional leading spinner
-    if style.show_spinner && !style.tick_chars.is_empty() {
-        let frame = &style.tick_chars[tick_idx % style.tick_chars.len()];
-        let fcols = char_cols(frame.as_str());
-        if used + fcols <= max_cols {
-            out.push_str(style.spinner_style.paint_if(color, frame.as_str()).as_str());
-            used += fcols;
-        }
-    }
-
-    // 2. Optional prefix
-    if !prefix.is_empty() {
-        let pcols = term::visible_len(prefix);
-        let sep = if used > 0 { 1 } else { 0 };
-        if used + sep + pcols <= max_cols {
-            if sep > 0 {
-                out.push(' ');
-                used += 1;
-            }
-            out.push_str(style.prefix_style.paint_if(color, prefix).as_str());
-            used += pcols;
-        }
-    }
-
-    // 3. Optional elapsed `[MM:SS]`
-    if style.show_elapsed {
-        let secs = elapsed.as_secs();
-        let el = format!("[{:02}:{:02}]", secs / 60, secs % 60);
-        let ecols = el.len();
-        let sep = if used > 0 { 1 } else { 0 };
-        if used + sep + ecols <= max_cols {
-            if sep > 0 {
-                out.push(' ');
-                used += 1;
-            }
-            out.push_str(el.as_str());
-            used += ecols;
-        }
-    }
-
-    // Precompute count / percent suffixes so the bar width adapts cleanly.
-    let mut meta = String::new();
-    if let Some(total) = len {
-        let clamped = if pos > total { total } else { pos };
-        if style.show_counts {
-            let _ = std::fmt::write(&mut meta, format_args!(" {}/{}", clamped, total));
-        }
-        if style.show_percent {
-            let pct = if total == 0 {
-                100
-            } else {
-                (clamped * 100) / total
-            };
-            let _ = std::fmt::write(&mut meta, format_args!(" {:>3}%", pct));
-        }
-    } else if style.show_counts && pos > 0 {
-        let _ = std::fmt::write(&mut meta, format_args!(" {}", pos));
-    }
-    let meta_cols = meta.len();
-
-    // 4. Optional progress bar `[====> ]`
-    if style.show_bar {
-        if let Some(total) = len {
-            let sep = if used > 0 { 1 } else { 0 };
-            let overhead = sep + 2 + meta_cols;
-            if used + overhead + 4 <= max_cols {
-                let avail = max_cols - used - overhead;
-                let bar_w = if avail < style.bar_width {
-                    avail
-                } else {
-                    style.bar_width
-                };
-                if sep > 0 {
-                    out.push(' ');
-                    used += 1;
-                }
-                let clamped = if pos > total { total } else { pos };
-                let filled = if total == 0 {
-                    bar_w
-                } else {
-                    ((clamped as usize) * bar_w) / (total as usize)
-                };
-                let mut bar_fill = String::new();
-                let mut bar_rest = String::new();
-                if clamped >= total {
-                    for _ in 0..bar_w {
-                        bar_fill.push_str(style.filled.as_str());
-                    }
-                } else {
-                    let eq_count = if filled >= bar_w {
-                        bar_w.saturating_sub(1)
-                    } else {
-                        filled
-                    };
-                    for _ in 0..eq_count {
-                        bar_fill.push_str(style.filled.as_str());
-                    }
-                    if eq_count < bar_w {
-                        bar_fill.push_str(style.current.as_str());
-                        for _ in (eq_count + 1)..bar_w {
-                            bar_rest.push_str(style.empty.as_str());
-                        }
-                    }
-                }
-                out.push('[');
-                out.push_str(style.bar_style.paint_if(color, bar_fill.as_str()).as_str());
-                out.push_str(bar_rest.as_str());
-                out.push(']');
-                used += 2 + bar_w;
-            }
-        }
-    }
-
-    // 5. Counts / percent
-    if !meta.is_empty() && used + meta_cols <= max_cols {
-        out.push_str(meta.as_str());
-        used += meta_cols;
-    }
-
-    // 6. Optional trailing message, truncated cleanly to fit terminal width
-    if !message.is_empty() {
-        let rem = max_cols.saturating_sub(used);
-        let sep = if used > 0 { ": " } else { "" };
-        if rem > sep.len() {
-            let budget = rem - sep.len();
-            let truncated = truncate_cols(message, budget);
-            if !truncated.is_empty() {
-                out.push_str(sep);
-                out.push_str(truncated.as_str());
-            }
-        }
-    }
-
-    out
 }
 
 fn char_cols(s: &str) -> usize {

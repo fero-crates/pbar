@@ -1,12 +1,11 @@
 use std::time::Duration;
 
-use pbar::{DrawTarget, ProgressBar, ProgressStyle, render_line};
+use pbar::{DrawTarget, ProgressBar, ProgressStyle};
 
 #[test]
 fn render_bar_and_spinner_frames() {
     let style = ProgressStyle::default_bar().bar_width(10);
-    let line0 = render_line(
-        &style,
+    let line0 = style.render_line(
         0,
         Some(10),
         "Building",
@@ -18,8 +17,7 @@ fn render_bar_and_spinner_frames() {
     );
     assert_eq!(line0, "⠋ Building [>         ] 0/10: std, cli");
 
-    let line5 = render_line(
-        &style,
+    let line5 = style.render_line(
         5,
         Some(10),
         "Building",
@@ -31,8 +29,7 @@ fn render_bar_and_spinner_frames() {
     );
     assert_eq!(line5, "⠙ Building [=====>    ] 5/10: fero_frontend");
 
-    let line10 = render_line(
-        &style,
+    let line10 = style.render_line(
         10,
         Some(10),
         "Building",
@@ -50,8 +47,7 @@ fn render_spinner_only_and_ascii_ticks() {
     let style = ProgressStyle::default_spinner()
         .ascii_ticks()
         .show_elapsed(true);
-    let s0 = render_line(
-        &style,
+    let s0 = style.render_line(
         0,
         None,
         "Checking",
@@ -63,8 +59,7 @@ fn render_spinner_only_and_ascii_ticks() {
     );
     assert_eq!(s0, "| Checking [01:05]: fero_doc");
 
-    let s1 = render_line(
-        &style,
+    let s1 = style.render_line(
         0,
         None,
         "Checking",
@@ -80,8 +75,7 @@ fn render_spinner_only_and_ascii_ticks() {
 #[test]
 fn truncates_long_message_to_terminal_width() {
     let style = ProgressStyle::default_bar().bar_width(10);
-    let line = render_line(
-        &style,
+    let line = style.render_line(
         3,
         Some(10),
         "Building",
@@ -93,9 +87,9 @@ fn truncates_long_message_to_terminal_width() {
     );
     assert!(line.ends_with("..."), "expected ellipsis: {}", line);
     assert!(
-        term::visible_len(line.as_str()) < 46,
+        term::Style::visible_len(line.as_str()) < 46,
         "line exceeded terminal width: {} ({})",
-        term::visible_len(line.as_str()),
+        term::Style::visible_len(line.as_str()),
         line
     );
 }
@@ -108,8 +102,7 @@ fn render_percent_and_custom_chars() {
         .show_counts(false)
         .show_percent(true)
         .progress_chars("#", "#", "-");
-    let line = render_line(
-        &style,
+    let line = style.render_line(
         4,
         Some(10),
         "Syncing",
