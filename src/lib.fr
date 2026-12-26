@@ -12,9 +12,10 @@
 //! ```fero,no_run
 //! use std::time::Duration;
 //!
-//! use pbar::ProgressBar;
+//! use pbar::{ProgressBar, ProgressStyle};
 //!
 //! let pb = ProgressBar::new(10)
+//!     .with_style(ProgressStyle::default_bar())
 //!     .with_prefix("Building")
 //!     .with_message("core");
 //! pb.enable_steady_tick(Duration::from_millis(80));
@@ -27,11 +28,9 @@
 //! ```
 
 use std::{
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
-    },
-    thread::{self, JoinHandle},
+    fmt,
+    io::{self, Write},
+    sync::{Arc, Mutex, MutexGuard},
     time::{Duration, Instant},
 };
 
@@ -70,8 +69,14 @@ impl DrawTarget {
 
     fn write_raw(self, text: &str) {
         match self {
-            DrawTarget::Stderr => eprint!("{}", text),
-            DrawTarget::Stdout => print!("{}", text),
+            DrawTarget::Stderr => {
+                eprint!("{}", text);
+                let _ = io::stderr().flush();
+            }
+            DrawTarget::Stdout => {
+                print!("{}", text);
+                let _ = io::stdout().flush();
+            }
             DrawTarget::Hidden => {}
         }
     }
@@ -82,6 +87,99 @@ impl DrawTarget {
             DrawTarget::Stdout => println!("{}", line),
             DrawTarget::Hidden => {}
         }
+    }
+}
+
+/// Snapshot of progress state passed to [`ProgressStyle::render_line`].
+///
+/// # Examples
+///
+/// ```
+/// use std::time::Duration;
+///
+/// use pbar::{ProgressStyle, RenderState};
+///
+/// let state = RenderState::new(3, Some(10))
+///     .prefix("Downloading")
+///     .message("archive.tar.gz")
+///     .elapsed(Duration::from_secs(12))
+///     .width(80);
+/// let line = ProgressStyle::default_bar()
+///     .bar_width(10)
+///     .render_line(&state);
+/// assert_eq!(line, "⠋ Downloading [===>      ] 3/10: archive.tar.gz");
+/// ```
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RenderState<'a> {
+    /// Current progress position.
+    pub pos: u64,
+    /// Optional total length (`None` for an indeterminate spinner).
+    pub len: Option<u64>,
+    /// Leading prefix label (for example `"Building"`).
+    pub prefix: &'a str,
+    /// Trailing status message.
+    pub message: &'a str,
+    /// Current spinner frame index.
+    pub tick_idx: usize,
+    /// Time elapsed since the bar started.
+    pub elapsed: Duration,
+    /// Target terminal width in columns.
+    pub width: usize,
+    /// Whether ANSI color escape codes should be emitted.
+    pub color: bool,
+}
+
+impl<'a> RenderState<'a> {
+    /// Creates a render state at `pos` with optional total `len`, defaulting to
+    /// an empty prefix/message, tick `0`, zero elapsed time, width `80`, and
+    /// color disabled.
+    pub fn new(pos: u64, len: Option<u64>) -> RenderState<'a> {
+        RenderState {
+            pos,
+            len,
+            prefix: "",
+            message: "",
+            tick_idx: 0,
+            elapsed: Duration::from_secs(0),
+            width: 80,
+            color: false,
+        }
+    }
+
+    /// Sets the leading prefix label.
+    pub fn prefix(mut self, prefix: &'a str) -> RenderState<'a> {
+        self.prefix = prefix;
+        self
+    }
+
+    /// Sets the trailing status message.
+    pub fn message(mut self, message: &'a str) -> RenderState<'a> {
+        self.message = message;
+        self
+    }
+
+    /// Sets the spinner frame index.
+    pub fn tick_idx(mut self, tick_idx: usize) -> RenderState<'a> {
+        self.tick_idx = tick_idx;
+        self
+    }
+
+    /// Sets the elapsed duration.
+    pub fn elapsed(mut self, elapsed: Duration) -> RenderState<'a> {
+        self.elapsed = elapsed;
+        self
+    }
+
+    /// Sets the target terminal width in columns.
+    pub fn width(mut self, width: usize) -> RenderState<'a> {
+        self.width = width;
+        self
+    }
+
+    /// Sets whether ANSI color escape codes should be emitted.
+    pub fn color(mut self, color: bool) -> RenderState<'a> {
+        self.color = color;
+        self
     }
 }
 
@@ -208,72 +306,61 @@ impl ProgressStyle {
         self
     }
 
-    /// Renders a single progress line using this style, fitted to `width`
-    /// terminal columns.
+    /// Renders a single progress line using this style, fitted to
+    /// `state.width` terminal columns.
     ///
     /// # Examples
     ///
     /// ```
-    /// use std::time::Duration;
-    ///
-    /// use pbar::ProgressStyle;
+    /// use pbar::{ProgressStyle, RenderState};
     ///
     /// let style = ProgressStyle::default_bar().bar_width(10);
-    /// let line = style.render_line(
-    ///     5,
-    ///     Some(10),
-    ///     "Building",
-    ///     "core",
-    ///     0,
-    ///     Duration::from_secs(0),
-    ///     80,
-    ///     false,
-    /// );
+    /// let state = RenderState::new(5, Some(10))
+    ///     .prefix("Building")
+    ///     .message("core");
+    /// let line = style.render_line(&state);
     /// assert_eq!(line, "⠋ Building [=====>    ] 5/10: core");
     /// ```
-    #[allow(too_many_arguments)]
-    pub fn render_line(
-        &self,
-        pos: u64,
-        len: Option<u64>,
-        prefix: &str,
-        message: &str,
-        tick_idx: usize,
-        elapsed: Duration,
-        width: usize,
-        color: bool,
-    ) -> String {
-        let max_cols = if width > 1 { width - 1 } else { 1 };
+    pub fn render_line(&self, state: &RenderState<'_>) -> String {
+        let max_cols = if state.width > 1 { state.width - 1 } else { 1 };
         let mut out = String::new();
         let mut used: usize = 0;
 
         // 1. Optional leading spinner
         if self.show_spinner && !self.tick_chars.is_empty() {
-            let frame = &self.tick_chars[tick_idx % self.tick_chars.len()];
-            let fcols = char_cols(frame.as_str());
+            let frame = &self.tick_chars[state.tick_idx % self.tick_chars.len()];
+            let fcols = Style::visible_len(frame.as_str());
             if used + fcols <= max_cols {
-                out.push_str(self.spinner_style.paint_if(color, frame.as_str()).as_str());
+                out.push_str(
+                    self.spinner_style
+                        .paint_if(state.color, frame.as_str())
+                        .as_str(),
+                );
                 used += fcols;
             }
         }
 
         // 2. Optional prefix
-        if !prefix.is_empty() {
-            let pcols = Style::visible_len(prefix);
+        if !state.prefix.is_empty() {
+            let pcols = Style::visible_len(state.prefix);
             let sep = if used > 0 { 1 } else { 0 };
             if used + sep + pcols <= max_cols {
                 if sep > 0 {
                     out.push(' ');
                     used += 1;
                 }
-                out.push_str(self.prefix_style.paint_if(color, prefix).as_str());
+                out.push_str(
+                    self.prefix_style
+                        .paint_if(state.color, state.prefix)
+                        .as_str(),
+                );
                 used += pcols;
             }
         }
 
         // 3. Optional elapsed `[MM:SS]`
         if self.show_elapsed {
-            let secs = elapsed.as_secs();
+            let secs = state.elapsed.as_secs();
             let el = format!("[{:02}:{:02}]", secs / 60, secs % 60);
             let ecols = el.len();
             let sep = if used > 0 { 1 } else { 0 };
@@ -289,27 +376,27 @@ impl ProgressStyle {
 
         // Precompute count / percent suffixes so the bar width adapts cleanly.
         let mut meta = String::new();
-        if let Some(total) = len {
-            let clamped = if pos > total { total } else { pos };
+        if let Some(total) = state.len {
+            let clamped = if state.pos > total { total } else { state.pos };
             if self.show_counts {
-                let _ = std::fmt::write(&mut meta, format_args!(" {}/{}", clamped, total));
+                let _ = fmt::write(&mut meta, format_args!(" {}/{}", clamped, total));
             }
             if self.show_percent {
                 let pct = if total == 0 {
-                    100
+                    100u64
                 } else {
-                    (clamped * 100) / total
+                    (((clamped as u128) * 100u128) / (total as u128)) as u64
                 };
-                let _ = std::fmt::write(&mut meta, format_args!(" {:>3}%", pct));
+                let _ = fmt::write(&mut meta, format_args!(" {:>3}%", pct));
             }
-        } else if self.show_counts && pos > 0 {
-            let _ = std::fmt::write(&mut meta, format_args!(" {}", pos));
+        } else if self.show_counts && state.pos > 0 {
+            let _ = fmt::write(&mut meta, format_args!(" {}", state.pos));
         }
         let meta_cols = meta.len();
 
         // 4. Optional progress bar `[====> ]`
         if self.show_bar {
-            if let Some(total) = len {
+            if let Some(total) = state.len {
                 let sep = if used > 0 { 1 } else { 0 };
                 let overhead = sep + 2 + meta_cols;
                 if used + overhead + 4 <= max_cols {
@@ -323,11 +410,11 @@ impl ProgressStyle {
                         out.push(' ');
                         used += 1;
                     }
-                    let clamped = if pos > total { total } else { pos };
+                    let clamped = if state.pos > total { total } else { state.pos };
                     let filled = if total == 0 {
                         bar_w
                     } else {
-                        ((clamped as usize) * bar_w) / (total as usize)
+                        (((clamped as u128) * (bar_w as u128)) / (total as u128)) as usize
                     };
                     let mut bar_fill = String::new();
                     let mut bar_rest = String::new();
@@ -352,7 +439,11 @@ impl ProgressStyle {
                         }
                     }
                     out.push('[');
-                    out.push_str(self.bar_style.paint_if(color, bar_fill.as_str()).as_str());
+                    out.push_str(
+                        self.bar_style
+                            .paint_if(state.color, bar_fill.as_str())
+                            .as_str(),
+                    );
                     out.push_str(bar_rest.as_str());
                     out.push(']');
                     used += 2 + bar_w;
@@ -367,12 +458,12 @@ impl ProgressStyle {
         }
 
         // 6. Optional trailing message, truncated cleanly to fit terminal width
-        if !message.is_empty() {
+        if !state.message.is_empty() {
             let rem = max_cols.saturating_sub(used);
             let sep = if used > 0 { ": " } else { "" };
             if rem > sep.len() {
                 let budget = rem - sep.len();
-                let truncated = truncate_cols(message, budget);
+                let truncated = truncate_cols(state.message, budget);
                 if !truncated.is_empty() {
                     out.push_str(sep);
                     out.push_str(truncated.as_str());
@@ -384,9 +475,118 @@ impl ProgressStyle {
     }
 }
 
-struct Ticker {
-    stop: Arc<AtomicBool>,
-    handle: Option<JoinHandle<()>>,
+#[cfg(not(target_os = "js"))]
+mod ticker {
+    use std::{
+        sync::{
+            Arc, Mutex, Weak,
+            atomic::{AtomicBool, Ordering},
+        },
+        thread::{self, JoinHandle},
+        time::Duration,
+    };
+
+    use super::Inner;
+
+    pub(super) struct Ticker {
+        stop: Arc<AtomicBool>,
+        handle: Option<JoinHandle<()>>,
+    }
+
+    pub(super) fn stop_ticker(slot: &mut Option<Ticker>) -> Option<JoinHandle<()>> {
+        match slot.take() {
+            Some(mut t) => {
+                t.stop.store(true, Ordering::Release);
+                if let Some(h) = t.handle.take() {
+                    h.thread().unpark();
+                    Some(h)
+                } else {
+                    None
+                }
+            }
+            None => None,
+        }
+    }
+
+    pub(super) fn join_handle(handle: Option<JoinHandle<()>>) {
+        if let Some(h) = handle {
+            if h.thread().id() != thread::current().id() {
+                let _ = h.join();
+            }
+        }
+    }
+
+    pub(super) fn spawn_ticker(inner: &Arc<Mutex<Inner>>, interval: Duration, force_run: bool) {
+        let old = {
+            let mut g = inner.lock().unwrap_or_else(|e| e.into_inner());
+            if g.finished || (!force_run && !g.target.is_visible()) {
+                return;
+            }
+            stop_ticker(&mut g.ticker)
+        };
+        join_handle(old);
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = stop.clone();
+        let weak: Weak<Mutex<Inner>> = Arc::downgrade(inner);
+        let handle = thread::spawn(move || {
+            while !stop_bg.load(Ordering::Acquire) {
+                thread::park_timeout(interval);
+                if stop_bg.load(Ordering::Acquire) {
+                    break;
+                }
+                let Some(strong) = weak.upgrade() else {
+                    break;
+                };
+                let mut g = strong.lock().unwrap_or_else(|e| e.into_inner());
+                if g.finished || stop_bg.load(Ordering::Acquire) {
+                    break;
+                }
+                g.tick_idx = g.tick_idx.wrapping_add(1);
+                g.draw();
+            }
+        });
+
+        let mut g = inner.lock().unwrap_or_else(|e| e.into_inner());
+        if g.finished {
+            stop.store(true, Ordering::Release);
+            handle.thread().unpark();
+            drop(g);
+            join_handle(Some(handle));
+            return;
+        }
+        g.ticker = Some(Ticker {
+            stop,
+            handle: Some(handle),
+        });
+        g.draw();
+    }
+}
+
+#[cfg(target_os = "js")]
+mod ticker {
+    use std::{
+        sync::{Arc, Mutex},
+        time::Duration,
+    };
+
+    use super::Inner;
+
+    pub(super) struct Ticker;
+
+    pub(super) fn stop_ticker(slot: &mut Option<Ticker>) -> Option<()> {
+        let _ = slot.take();
+        None
+    }
+
+    pub(super) fn join_handle(_handle: Option<()>) {}
+
+    pub(super) fn spawn_ticker(inner: &Arc<Mutex<Inner>>, _interval: Duration, _force_run: bool) {
+        let mut g = inner.lock().unwrap_or_else(|e| e.into_inner());
+        if !g.finished && g.target.is_visible() {
+            g.draw();
+        }
+    }
 }
 
 struct Inner {
@@ -400,7 +600,8 @@ struct Inner {
     started: Instant,
     drawn: bool,
     finished: bool,
-    ticker: Option<Ticker>,
+    suspended: usize,
+    ticker: Option<ticker::Ticker>,
 }
 
 impl Inner {
@@ -413,7 +614,7 @@ impl Inner {
     }
 
     fn draw(&mut self) {
-        if self.finished || !self.target.is_visible() {
+        if self.finished || self.suspended > 0 || !self.target.is_visible() {
             return;
         }
         let Some(stream) = self.target.stream() else {
@@ -424,33 +625,40 @@ impl Inner {
             Some((cols, _)) if cols > 20 => cols as usize,
             _ => 80,
         };
-        let line = self.style.render_line(
-            self.pos,
-            self.len,
-            self.prefix.as_str(),
-            self.message.as_str(),
-            self.tick_idx,
-            self.started.elapsed(),
+        let state = RenderState {
+            pos: self.pos,
+            len: self.len,
+            prefix: self.prefix.as_str(),
+            message: self.message.as_str(),
+            tick_idx: self.tick_idx,
+            elapsed: self.started.elapsed(),
             width,
             color,
-        );
+        };
+        let line = self.style.render_line(&state);
         self.target
             .write_raw(format!("\r{}{}", CLEAR_LINE, line).as_str());
         self.drawn = true;
     }
+}
 
-    fn stop_ticker(&mut self) -> Option<JoinHandle<()>> {
-        match self.ticker.take() {
-            Some(mut t) => {
-                t.stop.store(true, Ordering::Release);
-                if let Some(h) = t.handle.take() {
-                    h.thread().unpark();
-                    Some(h)
-                } else {
-                    None
-                }
-            }
-            None => None,
+impl Drop for Inner {
+    fn drop(&mut self) {
+        let h = ticker::stop_ticker(&mut self.ticker);
+        ticker::join_handle(h);
+    }
+}
+
+struct SuspendGuard<'a> {
+    bar: &'a ProgressBar,
+}
+
+impl<'a> Drop for SuspendGuard<'a> {
+    fn drop(&mut self) {
+        let mut g = self.bar.lock_inner();
+        g.suspended = g.suspended.saturating_sub(1);
+        if g.suspended == 0 && !g.finished {
+            g.draw();
         }
     }
 }
@@ -458,18 +666,48 @@ impl Inner {
 /// Thread-safe handle to a terminal progress bar or spinner.
 ///
 /// Cloning a `ProgressBar` returns another handle to the same underlying bar.
+/// If a steady-tick background thread is active, dropping the last handle
+/// stops and cleans up that thread automatically.
 #[derive(Clone)]
 pub struct ProgressBar {
     inner: Arc<Mutex<Inner>>,
 }
 
+impl fmt::Debug for ProgressBar {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        let g = self.lock_inner();
+        f.debug_struct("ProgressBar")
+            .field("pos", &g.pos)
+            .field("len", &g.len)
+            .field("prefix", &g.prefix)
+            .field("message", &g.message)
+            .field("finished", &g.finished)
+            .finish()
+    }
+}
+
 impl ProgressBar {
+    fn lock_inner(&self) -> MutexGuard<'_, Inner> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// Creates a determinate progress bar of length `len` on stderr.
     pub fn new(len: u64) -> ProgressBar {
         ProgressBar::with_draw_target(Some(len), DrawTarget::Stderr)
     }
 
     /// Creates an indeterminate spinner on stderr.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use pbar::ProgressBar;
+    ///
+    /// let spinner = ProgressBar::new_spinner().with_prefix("Resolving");
+    /// assert_eq!(spinner.length(), None);
+    /// spinner.tick();
+    /// spinner.finish_and_clear();
+    /// ```
     pub fn new_spinner() -> ProgressBar {
         ProgressBar::with_draw_target(None, DrawTarget::Stderr)
     }
@@ -482,9 +720,10 @@ impl ProgressBar {
     /// Creates a progress bar with an optional total length and explicit
     /// [`DrawTarget`].
     pub fn with_draw_target(len: Option<u64>, target: DrawTarget) -> ProgressBar {
-        let style = match len {
-            Some(_) => ProgressStyle::default_bar(),
-            None => ProgressStyle::default_spinner(),
+        let style = if len.is_some() {
+            ProgressStyle::default_bar()
+        } else {
+            ProgressStyle::default_spinner()
         };
         ProgressBar {
             inner: Arc::new(Mutex::new(Inner {
@@ -498,6 +737,7 @@ impl ProgressBar {
                 started: Instant::now(),
                 drawn: false,
                 finished: false,
+                suspended: 0,
                 ticker: None,
             })),
         }
@@ -511,7 +751,7 @@ impl ProgressBar {
 
     /// Sets the style on an existing progress bar.
     pub fn set_style(&self, style: ProgressStyle) {
-        let mut g = self.inner.lock().unwrap();
+        let mut g = self.lock_inner();
         g.style = style;
         g.draw();
     }
@@ -524,7 +764,7 @@ impl ProgressBar {
 
     /// Updates the prefix label (for example `"Building"` or `"Downloading"`).
     pub fn set_prefix(&self, prefix: &str) {
-        let mut g = self.inner.lock().unwrap();
+        let mut g = self.lock_inner();
         g.prefix = prefix.to_string();
         g.draw();
     }
@@ -537,45 +777,45 @@ impl ProgressBar {
 
     /// Updates the trailing status message and redraws.
     pub fn set_message(&self, msg: &str) {
-        let mut g = self.inner.lock().unwrap();
+        let mut g = self.lock_inner();
         g.message = msg.to_string();
         g.draw();
     }
 
     /// Sets the total length of the progress bar.
     pub fn set_length(&self, len: u64) {
-        let mut g = self.inner.lock().unwrap();
+        let mut g = self.lock_inner();
         g.len = Some(len);
         g.draw();
     }
 
     /// Sets the current progress position and redraws.
     pub fn set_position(&self, pos: u64) {
-        let mut g = self.inner.lock().unwrap();
+        let mut g = self.lock_inner();
         g.pos = pos;
         g.draw();
     }
 
     /// Advances the progress position by `delta` and redraws.
     pub fn inc(&self, delta: u64) {
-        let mut g = self.inner.lock().unwrap();
+        let mut g = self.lock_inner();
         g.pos = g.pos.saturating_add(delta);
         g.draw();
     }
 
     /// Returns the current progress position.
     pub fn position(&self) -> u64 {
-        self.inner.lock().unwrap().pos
+        self.lock_inner().pos
     }
 
     /// Returns the configured total length, if any.
     pub fn length(&self) -> Option<u64> {
-        self.inner.lock().unwrap().len
+        self.lock_inner().len
     }
 
     /// Advances the spinner frame by one step and redraws.
     pub fn tick(&self) {
-        let mut g = self.inner.lock().unwrap();
+        let mut g = self.lock_inner();
         if g.finished {
             return;
         }
@@ -586,58 +826,32 @@ impl ProgressBar {
     /// Starts a lightweight background thread that ticks the spinner every
     /// `interval` while the bar is active on an interactive terminal.
     ///
+    /// On `js-wasm32` (which has no OS threads), this draws the current frame
+    /// without spawning a thread.
+    ///
     /// Call [`ProgressBar::finish`], [`ProgressBar::finish_and_clear`], or
-    /// [`ProgressBar::disable_steady_tick`] when done to stop the background
-    /// thread.
+    /// [`ProgressBar::disable_steady_tick`] when done, or simply drop the last
+    /// handle to stop the background thread automatically.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::time::Duration;
+    ///
+    /// use pbar::ProgressBar;
+    ///
+    /// let pb = ProgressBar::hidden().with_prefix("Working");
+    /// pb.enable_steady_tick(Duration::from_millis(80));
+    /// pb.finish_and_clear();
+    /// ```
     pub fn enable_steady_tick(&self, interval: Duration) {
-        let old = {
-            let mut g = self.inner.lock().unwrap();
-            if g.finished || !g.target.is_visible() {
-                return;
-            }
-            g.stop_ticker()
-        };
-        if let Some(h) = old {
-            let _ = h.join();
-        }
-        let stop = Arc::new(AtomicBool::new(false));
-        let stop_bg = stop.clone();
-        let inner_bg = self.inner.clone();
-        let handle = thread::spawn(move || {
-            while !stop_bg.load(Ordering::Acquire) {
-                thread::park_timeout(interval);
-                if stop_bg.load(Ordering::Acquire) {
-                    break;
-                }
-                let mut g = inner_bg.lock().unwrap();
-                if g.finished || stop_bg.load(Ordering::Acquire) {
-                    break;
-                }
-                g.tick_idx = g.tick_idx.wrapping_add(1);
-                g.draw();
-            }
-        });
-        let mut g = self.inner.lock().unwrap();
-        if g.finished {
-            stop.store(true, Ordering::Release);
-            handle.thread().unpark();
-            drop(g);
-            let _ = handle.join();
-            return;
-        }
-        g.ticker = Some(Ticker {
-            stop,
-            handle: Some(handle),
-        });
-        g.draw();
+        ticker::spawn_ticker(&self.inner, interval, false);
     }
 
     /// Stops any active steady-tick background thread.
     pub fn disable_steady_tick(&self) {
-        let h = self.inner.lock().unwrap().stop_ticker();
-        if let Some(handle) = h {
-            let _ = handle.join();
-        }
+        let h = ticker::stop_ticker(&mut self.lock_inner().ticker);
+        ticker::join_handle(h);
     }
 
     /// Prints `line` cleanly above the progress bar and redraws the bar below
@@ -645,8 +859,18 @@ impl ProgressBar {
     ///
     /// When the output stream is not a TTY (for example in CI logs), `line` is
     /// still printed normally without any ANSI control characters.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use pbar::ProgressBar;
+    ///
+    /// let pb = ProgressBar::hidden();
+    /// pb.println("step 1 complete");
+    /// pb.finish_and_clear();
+    /// ```
     pub fn println(&self, line: &str) {
-        let mut g = self.inner.lock().unwrap();
+        let mut g = self.lock_inner();
         g.clear_line();
         g.target.write_line(line);
         if !g.finished {
@@ -655,24 +879,39 @@ impl ProgressBar {
     }
 
     /// Temporarily clears the progress bar, runs `f`, and redraws the bar.
+    ///
+    /// The internal lock is released while `f` executes, so calling methods on
+    /// this `ProgressBar` inside `f` does not deadlock and panics inside `f`
+    /// still restore the bar cleanly.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use pbar::ProgressBar;
+    ///
+    /// let pb = ProgressBar::hidden();
+    /// pb.inc(3);
+    /// let observed = pb.suspend(|| pb.position());
+    /// assert_eq!(observed, 3);
+    /// ```
     pub fn suspend<F: FnOnce() -> R, R>(&self, f: F) -> R {
-        let mut g = self.inner.lock().unwrap();
-        g.clear_line();
-        let out = f();
-        if !g.finished {
-            g.draw();
+        {
+            let mut g = self.lock_inner();
+            g.suspended += 1;
+            g.clear_line();
         }
-        out
+        let _guard = SuspendGuard { bar: self };
+        f()
     }
 
     /// Stops the bar, draws its final state, and terminates with a newline.
     pub fn finish(&self) {
         let h = {
-            let mut g = self.inner.lock().unwrap();
+            let mut g = self.lock_inner();
             if g.finished {
                 return;
             }
-            let h = g.stop_ticker();
+            let h = ticker::stop_ticker(&mut g.ticker);
             if let Some(len) = g.len {
                 if g.pos < len {
                     g.pos = len;
@@ -686,85 +925,342 @@ impl ProgressBar {
             g.finished = true;
             h
         };
-        if let Some(handle) = h {
-            let _ = handle.join();
-        }
+        ticker::join_handle(h);
     }
 
-    /// Updates the message and finishes the bar, leaving it visible on screen.
+    /// Updates the message and finishes the bar in a single redraw, leaving it
+    /// visible on screen.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use pbar::ProgressBar;
+    ///
+    /// let pb = ProgressBar::hidden();
+    /// pb.set_length(4);
+    /// pb.finish_with_message("done");
+    /// assert!(pb.is_finished());
+    /// assert_eq!(pb.position(), 4);
+    /// ```
     pub fn finish_with_message(&self, msg: &str) {
-        self.set_message(msg);
-        self.finish();
+        let h = {
+            let mut g = self.lock_inner();
+            if g.finished {
+                return;
+            }
+            let h = ticker::stop_ticker(&mut g.ticker);
+            g.message = msg.to_string();
+            if let Some(len) = g.len {
+                if g.pos < len {
+                    g.pos = len;
+                }
+            }
+            g.draw();
+            if g.drawn {
+                g.target.write_raw("\n");
+                g.drawn = false;
+            }
+            g.finished = true;
+            h
+        };
+        ticker::join_handle(h);
     }
 
     /// Stops the bar and erases it cleanly from the terminal.
     pub fn finish_and_clear(&self) {
         let h = {
-            let mut g = self.inner.lock().unwrap();
-            let h = g.stop_ticker();
+            let mut g = self.lock_inner();
+            let h = ticker::stop_ticker(&mut g.ticker);
             g.clear_line();
             g.finished = true;
             h
         };
-        if let Some(handle) = h {
-            let _ = handle.join();
-        }
+        ticker::join_handle(h);
     }
 
     /// Returns `true` if [`ProgressBar::finish`] or
     /// [`ProgressBar::finish_and_clear`] has been called.
     pub fn is_finished(&self) -> bool {
-        self.inner.lock().unwrap().finished
+        self.lock_inner().finished
     }
 
     /// Renders the current bar line for a given terminal `width` and `color`
     /// setting without writing to the terminal.
     pub fn render_for_width(&self, width: usize, color: bool) -> String {
-        let g = self.inner.lock().unwrap();
-        g.style.render_line(
-            g.pos,
-            g.len,
-            g.prefix.as_str(),
-            g.message.as_str(),
-            g.tick_idx,
-            g.started.elapsed(),
+        let g = self.lock_inner();
+        let state = RenderState {
+            pos: g.pos,
+            len: g.len,
+            prefix: g.prefix.as_str(),
+            message: g.message.as_str(),
+            tick_idx: g.tick_idx,
+            elapsed: g.started.elapsed(),
             width,
             color,
-        )
+        };
+        g.style.render_line(&state)
     }
-}
-
-fn char_cols(s: &str) -> usize {
-    let mut n: usize = 0;
-    for _ in s.chars() {
-        n += 1;
-    }
-    n
 }
 
 fn truncate_cols(s: &str, max_cols: usize) -> String {
-    let total = char_cols(s);
-    if total <= max_cols {
+    if max_cols == 0 {
+        return String::new();
+    }
+    let visible = Style::visible_len(s);
+    if visible <= max_cols {
         return s.to_string();
     }
-    if max_cols <= 3 {
-        let mut out = String::new();
-        for (i, c) in s.chars().enumerate() {
-            if i >= max_cols {
-                break;
-            }
-            out.push(c);
-        }
-        return out;
-    }
+    let keep = if max_cols <= 3 {
+        max_cols
+    } else {
+        max_cols - 3
+    };
+    let bytes = s.as_bytes();
     let mut out = String::new();
-    let keep = max_cols - 3;
-    for (i, c) in s.chars().enumerate() {
-        if i >= keep {
+    let mut i: usize = 0;
+    let mut vis: usize = 0;
+    let mut saw_ansi = false;
+
+    while i < bytes.len() {
+        if bytes[i] == 0x1B && i + 1 < bytes.len() {
+            let next = bytes[i + 1];
+            if next == b'[' {
+                let start = i;
+                i += 2;
+                while i < bytes.len() && (bytes[i] < 0x40 || bytes[i] > 0x7E) {
+                    i += 1;
+                }
+                if i < bytes.len() {
+                    i += 1;
+                }
+                if vis < keep {
+                    out.push_str(&s[start..i]);
+                    saw_ansi = true;
+                }
+                continue;
+            }
+            if next == b']' {
+                let start = i;
+                i += 2;
+                while i < bytes.len() {
+                    if bytes[i] == 0x07 {
+                        i += 1;
+                        break;
+                    }
+                    if bytes[i] == 0x1B && i + 1 < bytes.len() && bytes[i + 1] == b'\\' {
+                        i += 2;
+                        break;
+                    }
+                    i += 1;
+                }
+                if vis < keep {
+                    out.push_str(&s[start..i]);
+                    saw_ansi = true;
+                }
+                continue;
+            }
+        }
+        if vis >= keep {
             break;
         }
+        let Some(c) = s[i..].chars().next() else {
+            break;
+        };
         out.push(c);
+        i += c.len_utf8();
+        vis += 1;
     }
-    out.push_str("...");
+
+    if saw_ansi {
+        out.push_str("\x1b[0m");
+    }
+    if max_cols > 3 {
+        out.push_str("...");
+    }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn render_zero_len_and_pos_exceeds_len() {
+        let style = ProgressStyle::default_bar()
+            .bar_width(10)
+            .show_percent(true);
+        let zero = style.render_line(&RenderState::new(0, Some(0)).prefix("Empty"));
+        assert!(zero.contains("[==========]"), "unexpected: {}", zero);
+        assert!(zero.contains("100%"), "unexpected: {}", zero);
+
+        let over = style.render_line(&RenderState::new(25, Some(10)).prefix("Over"));
+        assert!(over.contains("[==========]"), "unexpected: {}", over);
+        assert!(over.contains("10/10"), "unexpected: {}", over);
+        assert!(over.contains("100%"), "unexpected: {}", over);
+    }
+
+    #[test]
+    fn render_large_u64_values_without_overflow() {
+        let style = ProgressStyle::default_bar()
+            .bar_width(10)
+            .show_spinner(false)
+            .show_counts(false)
+            .show_percent(true);
+        let total = u64::MAX - 1;
+        let half = total / 2;
+        let line = style.render_line(&RenderState::new(half, Some(total)).width(80));
+        assert!(line.contains(" 50%"), "expected 50%, got: {}", line);
+        assert!(line.contains("[=====>    ]"), "unexpected bar: {}", line);
+    }
+
+    #[test]
+    fn render_narrow_widths_never_panic() {
+        let style = ProgressStyle::default_bar()
+            .bar_width(20)
+            .show_elapsed(true)
+            .show_percent(true);
+        for w in [0usize, 1, 2, 5, 10, 15, 25] {
+            let line = style.render_line(
+                &RenderState::new(3, Some(10))
+                    .prefix("Building")
+                    .message("some very long status message")
+                    .elapsed(Duration::from_secs(75))
+                    .width(w),
+            );
+            let max_cols = if w > 1 { w - 1 } else { 1 };
+            assert!(
+                Style::visible_len(line.as_str()) <= max_cols,
+                "width {}: {} > {} ({})",
+                w,
+                Style::visible_len(line.as_str()),
+                max_cols,
+                line
+            );
+        }
+    }
+
+    #[test]
+    fn truncate_cols_preserves_ansi_and_resets() {
+        let styled = "\x1b[32mhello world from pbar\x1b[0m";
+        let truncated = truncate_cols(styled, 8);
+        assert_eq!(Style::strip_ansi(truncated.as_str()), "hello...");
+        assert_eq!(Style::visible_len(truncated.as_str()), 8);
+        assert!(truncated.starts_with("\x1b[32m"));
+        assert!(truncated.contains("\x1b[0m"));
+
+        assert_eq!(truncate_cols(styled, 0), "");
+        assert_eq!(Style::strip_ansi(truncate_cols(styled, 3).as_str()), "hel");
+        assert_eq!(truncate_cols("short", 10), "short");
+    }
+
+    #[test]
+    fn suspend_reentrancy_and_panic_recovery() {
+        let pb = ProgressBar::hidden().with_prefix("Task");
+        pb.set_length(10);
+        pb.inc(2);
+
+        // Calling ProgressBar methods inside suspend must not deadlock.
+        let pos = pb.suspend(|| {
+            pb.inc(3);
+            pb.set_message("inside suspend");
+            pb.position()
+        });
+        assert_eq!(pos, 5);
+        assert_eq!(pb.position(), 5);
+
+        // Panicking inside suspend must not poison the mutex.
+        let res = std::panic::catch_unwind(|| {
+            pb.suspend(|| {
+                panic!("simulated user failure");
+            });
+        });
+        assert!(res.is_err());
+
+        pb.inc(1);
+        assert_eq!(pb.position(), 6);
+        pb.finish_with_message("recovered");
+        assert!(pb.is_finished());
+        assert_eq!(pb.position(), 10);
+        assert!(pb.render_for_width(80, false).contains("recovered"));
+    }
+
+    #[test]
+    fn debug_formatting_works() {
+        let pb = ProgressBar::hidden()
+            .with_prefix("Build")
+            .with_message("app");
+        pb.set_length(5);
+        pb.inc(2);
+        let dbg = format!("{:?}", pb);
+        assert!(dbg.contains("ProgressBar"));
+        assert!(dbg.contains("Build"));
+        assert!(dbg.contains("app"));
+    }
+
+    #[cfg(not(target_os = "js"))]
+    #[test]
+    fn steady_tick_drop_stops_background_thread() {
+        let pb = ProgressBar::hidden();
+        ticker::spawn_ticker(&pb.inner, Duration::from_millis(5), true);
+        std::thread::sleep(Duration::from_millis(20));
+        let ticks = pb.lock_inner().tick_idx;
+        assert!(ticks >= 1, "expected steady tick to advance, got {}", ticks);
+        // Dropping `pb` without calling `finish()` must not leak or deadlock.
+        drop(pb);
+    }
+
+    #[cfg(not(target_os = "js"))]
+    #[test]
+    fn concurrent_updates_from_multiple_threads() {
+        let pb = ProgressBar::hidden().with_prefix("Parallel");
+        pb.set_length(400);
+        let mut handles = Vec::new();
+        for t in 0..4usize {
+            let bar = pb.clone();
+            handles.push(std::thread::spawn(move || {
+                for i in 0..100u64 {
+                    bar.inc(1);
+                    if i % 25 == 0 {
+                        bar.set_message(format!("worker-{}", t).as_str());
+                        bar.tick();
+                    }
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert_eq!(pb.position(), 400);
+        pb.finish_and_clear();
+        assert!(pb.is_finished());
+    }
+}
+
+#[cfg(test)]
+mod benches {
+    use std::bench::{Bencher, black_box};
+
+    use super::*;
+
+    #[bench]
+    fn bench_render_line(b: &mut Bencher) {
+        let style = ProgressStyle::default_bar()
+            .bar_width(26)
+            .show_percent(true)
+            .show_elapsed(true);
+        let state = RenderState::new(42, Some(100))
+            .prefix("Building")
+            .message("fero_frontend, fero_codegen, fero_linker")
+            .tick_idx(3)
+            .elapsed(Duration::from_secs(95))
+            .width(80)
+            .color(true);
+        b.iter(|| black_box(style.render_line(&state)));
+    }
+
+    #[bench]
+    fn bench_truncate_cols_ansi(b: &mut Bencher) {
+        let msg = "\x1b[36mcompiling\x1b[0m crate_alpha, crate_beta, crate_gamma, crate_delta";
+        b.iter(|| black_box(truncate_cols(msg, 32)));
+    }
 }

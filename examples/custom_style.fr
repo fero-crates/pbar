@@ -1,0 +1,30 @@
+use std::{thread, time::Duration};
+
+use pbar::{ProgressBar, ProgressStyle};
+use term::Style;
+
+fn main() {
+    let style = ProgressStyle::default_bar()
+        .ascii_ticks()
+        .bar_width(24)
+        .progress_chars("#", ">", "-")
+        .show_percent(true)
+        .show_elapsed(true)
+        .prefix_style(Style::new().green().bold())
+        .spinner_style(Style::new().yellow().bold())
+        .bar_style(Style::new().green());
+
+    let pb = ProgressBar::new(10)
+        .with_style(style)
+        .with_prefix("Syncing")
+        .with_message("connecting");
+    pb.enable_steady_tick(Duration::from_millis(90));
+
+    for i in 1..=10u64 {
+        pb.set_message(format!("chunk-{:02}.bin", i).as_str());
+        thread::sleep(Duration::from_millis(80));
+        pb.inc(1);
+    }
+
+    pb.finish_with_message("all chunks synced");
+}

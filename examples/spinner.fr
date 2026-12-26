@@ -1,0 +1,22 @@
+use std::{thread, time::Duration};
+
+use pbar::ProgressBar;
+
+fn main() {
+    let spinner = ProgressBar::new_spinner()
+        .with_prefix("Resolving")
+        .with_message("fetching package index...");
+    spinner.enable_steady_tick(Duration::from_millis(80));
+
+    let steps = [
+        "fetching package index...",
+        "resolving dependency graph...",
+        "verifying checksums...",
+    ];
+    for step in steps.iter() {
+        spinner.set_message(*step);
+        thread::sleep(Duration::from_millis(200));
+    }
+
+    spinner.finish_with_message("resolved 12 packages");
+}
